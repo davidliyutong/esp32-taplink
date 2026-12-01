@@ -4,6 +4,7 @@
 #include "esp_log.h"
 #include "esp_mac.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "router.h"
 #include "tinyusb.h"
@@ -23,12 +24,24 @@ typedef struct
 } usb_ncm_driver_t;
 
 static usb_ncm_driver_t s_driver;
-static volatile bool s_started;
-static volatile bool s_connected;
+static portMUX_TYPE s_state_lock = portMUX_INITIALIZER_UNLOCKED;
+static SemaphoreHandle_t s_event_mutex;
+static bool s_started;
+static bool s_connected;
+static bool s_suspended;
+static bool s_restarting;
+static uint32_t s_tx_inflight;
 static volatile uint32_t s_rx_count;
 static volatile uint32_t s_tx_count;
 
+#define USB_NCM_TX_TIMEOUT_MS 20
+#define USB_NCM_EVENT_POST_TIMEOUT_MS 100
+#define USB_NCM_TX_DRAIN_MAX_MS 200
+
 static void usb_ncm_start_dhcps_if_needed(void);
+static void usb_ncm_post_start_once(void);
+static void usb_ncm_post_connected_once(void);
+static void usb_ncm_post_disconnected_once(void);
 
 static void usb_ncm_make_local_mac(uint8_t out[6], const uint8_t base[6], uint8_t offset)
 {
@@ -44,28 +57,57 @@ static void usb_ncm_make_local_mac(uint8_t out[6], const uint8_t base[6], uint8_
 
 static esp_err_t usb_ncm_transmit(void *h, void *buffer, size_t len)
 {
-    s_tx_count++;
-    return tinyusb_net_send_sync(buffer, len, NULL, pdMS_TO_TICKS(100));
+    (void)h;
+    portENTER_CRITICAL(&s_state_lock);
+    bool can_tx = !s_restarting && s_connected && !s_suspended;
+    if (can_tx) {
+        s_tx_inflight++;
+    }
+    portEXIT_CRITICAL(&s_state_lock);
+
+    if (!can_tx) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    esp_err_t err = ESP_ERR_INVALID_STATE;
+    if (tud_mounted()) {
+        err = tinyusb_net_send_sync(buffer, len, NULL, pdMS_TO_TICKS(USB_NCM_TX_TIMEOUT_MS));
+    }
+
+    portENTER_CRITICAL(&s_state_lock);
+    s_tx_inflight--;
+    if (err == ESP_OK) {
+        s_tx_count++;
+    }
+    portEXIT_CRITICAL(&s_state_lock);
+    return err;
 }
 
 static void usb_ncm_free_rx(void *h, void *buffer)
 {
+    (void)h;
     free(buffer);
 }
 
 static esp_err_t usb_ncm_recv_cb(void *buffer, uint16_t len, void *ctx)
 {
     usb_ncm_driver_t *driver = (usb_ncm_driver_t *)ctx;
-    if (driver->base.netif) {
-        void *buf_copy = malloc(len);
-        if (!buf_copy) {
-            ESP_LOGW(TAG, "rx drop: alloc failed (%u bytes)", len);
-            return ESP_ERR_NO_MEM;
-        }
-        memcpy(buf_copy, buffer, len);
-        s_rx_count++;
-        esp_netif_receive(driver->base.netif, buf_copy, len, buf_copy);
+    portENTER_CRITICAL(&s_state_lock);
+    bool restarting = s_restarting;
+    portEXIT_CRITICAL(&s_state_lock);
+
+    if (restarting || len == 0 || !driver->base.netif) {
+        return ESP_OK;
     }
+
+    void *buf_copy = malloc(len);
+    if (!buf_copy) {
+        ESP_LOGW(TAG, "rx drop: alloc failed (%u bytes)", len);
+        return ESP_ERR_NO_MEM;
+    }
+    memcpy(buf_copy, buffer, len);
+    s_rx_count++;
+    esp_netif_receive(driver->base.netif, buf_copy, len, buf_copy);
     return ESP_OK;
 }
 
@@ -80,12 +122,55 @@ uint32_t usb_ncm_get_tx_count(void)
 
 void usb_ncm_prepare_restart(void)
 {
+    if (s_event_mutex) {
+        xSemaphoreTake(s_event_mutex, portMAX_DELAY);
+    }
+
+    bool already_restarting = false;
+    bool was_connected = false;
+    portENTER_CRITICAL(&s_state_lock);
+    if (s_restarting) {
+        already_restarting = true;
+    } else {
+        s_restarting = true;
+        s_suspended = false;
+        was_connected = s_connected;
+    }
+    portEXIT_CRITICAL(&s_state_lock);
+
+    if (already_restarting) {
+        if (s_event_mutex) {
+            xSemaphoreGive(s_event_mutex);
+        }
+        return;
+    }
+
     ESP_LOGI(TAG, "Disconnecting USB NCM before restart");
 
-    if (s_connected) {
-        s_connected = false;
+    if (was_connected) {
         void *handle = &s_driver;
-        esp_event_post(ETH_EVENT, ETHERNET_EVENT_DISCONNECTED, &handle, sizeof(handle), 0);
+        esp_err_t post_err = esp_event_post(ETH_EVENT, ETHERNET_EVENT_DISCONNECTED, &handle, sizeof(handle),
+                                            pdMS_TO_TICKS(USB_NCM_EVENT_POST_TIMEOUT_MS));
+        if (post_err == ESP_OK) {
+            portENTER_CRITICAL(&s_state_lock);
+            s_connected = false;
+            portEXIT_CRITICAL(&s_state_lock);
+        }
+    }
+
+    if (s_event_mutex) {
+        xSemaphoreGive(s_event_mutex);
+    }
+
+    /* Wait for any in-flight tinyusb_net_send_sync() on tcpip_thread to exit before deinit. */
+    for (int waited = 0; waited < USB_NCM_TX_DRAIN_MAX_MS; waited += 10) {
+        portENTER_CRITICAL(&s_state_lock);
+        uint32_t inflight = s_tx_inflight;
+        portEXIT_CRITICAL(&s_state_lock);
+        if (inflight == 0) {
+            break;
+        }
+        vTaskDelay(pdMS_TO_TICKS(10));
     }
 
     if (tud_inited()) {
@@ -102,6 +187,8 @@ void usb_ncm_prepare_restart(void)
 
 static void usb_ncm_port_event_handler(void *arg, esp_event_base_t base, int32_t event_id, void *event_data)
 {
+    (void)arg;
+    (void)base;
     void *handle = *(void **)event_data;
     if (handle != &s_driver)
         return;
@@ -117,6 +204,7 @@ static void usb_ncm_port_event_handler(void *arg, esp_event_base_t base, int32_t
         usb_ncm_start_dhcps_if_needed();
         break;
     case ETHERNET_EVENT_DISCONNECTED:
+        ESP_LOGI(TAG, "Port action: disconnected");
         esp_netif_action_disconnected(s_driver.base.netif, 0, 0, NULL);
         break;
     case ETHERNET_EVENT_STOP:
@@ -127,43 +215,152 @@ static void usb_ncm_port_event_handler(void *arg, esp_event_base_t base, int32_t
 
 bool usb_ncm_is_connected(void)
 {
-    return s_connected;
+    portENTER_CRITICAL(&s_state_lock);
+    bool connected = s_connected && !s_suspended && !s_restarting;
+    portEXIT_CRITICAL(&s_state_lock);
+    return connected;
 }
 
 static void usb_event_cb(tinyusb_event_t *event, void *arg)
 {
-    if (event->id == TINYUSB_EVENT_DETACHED) {
-        if (s_connected) {
-            s_connected = false;
-            ESP_LOGW(TAG, "USB host disconnected");
-            void *handle = &s_driver;
-            esp_event_post(ETH_EVENT, ETHERNET_EVENT_DISCONNECTED, &handle, sizeof(handle), 0);
+    (void)arg;
+    if (!event) {
+        return;
+    }
+
+    portENTER_CRITICAL(&s_state_lock);
+    bool restarting = s_restarting;
+    portEXIT_CRITICAL(&s_state_lock);
+    if (restarting) {
+        return;
+    }
+
+    switch (event->id) {
+    case TINYUSB_EVENT_ATTACHED:
+        portENTER_CRITICAL(&s_state_lock);
+        s_suspended = false;
+        portEXIT_CRITICAL(&s_state_lock);
+        ESP_LOGI(TAG, "USB host attached");
+        usb_ncm_post_start_once();
+        usb_ncm_post_connected_once();
+        break;
+    case TINYUSB_EVENT_DETACHED:
+        portENTER_CRITICAL(&s_state_lock);
+        s_suspended = false;
+        portEXIT_CRITICAL(&s_state_lock);
+        ESP_LOGW(TAG, "USB host disconnected");
+        usb_ncm_post_disconnected_once();
+        break;
+    case TINYUSB_EVENT_SUSPENDED:
+        portENTER_CRITICAL(&s_state_lock);
+        s_suspended = true;
+        portEXIT_CRITICAL(&s_state_lock);
+        ESP_LOGI(TAG, "USB host suspended (remote_wakeup=%d)", event->suspended.remote_wakeup);
+        break;
+    case TINYUSB_EVENT_RESUMED:
+        portENTER_CRITICAL(&s_state_lock);
+        s_suspended = false;
+        portEXIT_CRITICAL(&s_state_lock);
+        ESP_LOGI(TAG, "USB host resumed");
+        if (tud_mounted()) {
+            usb_ncm_post_start_once();
+            usb_ncm_post_connected_once();
         }
+        break;
+    default:
+        break;
     }
 }
 
 static void usb_ncm_post_start_once(void)
 {
-    if (s_started)
-        return;
+    if (s_event_mutex) {
+        xSemaphoreTake(s_event_mutex, portMAX_DELAY);
+    }
 
-    s_started = true;
-    void *handle = &s_driver;
-    esp_event_post(ETH_EVENT, ETHERNET_EVENT_START, &handle, sizeof(handle), portMAX_DELAY);
+    portENTER_CRITICAL(&s_state_lock);
+    bool should_post = !s_started && !s_restarting;
+    portEXIT_CRITICAL(&s_state_lock);
+
+    if (should_post) {
+        void *handle = &s_driver;
+        esp_err_t err = esp_event_post(ETH_EVENT, ETHERNET_EVENT_START, &handle, sizeof(handle), portMAX_DELAY);
+        if (err == ESP_OK) {
+            portENTER_CRITICAL(&s_state_lock);
+            s_started = true;
+            portEXIT_CRITICAL(&s_state_lock);
+        } else {
+            ESP_LOGE(TAG, "Failed to post ETH_EVENT start: %s", esp_err_to_name(err));
+        }
+    }
+
+    if (s_event_mutex) {
+        xSemaphoreGive(s_event_mutex);
+    }
 }
 
 static void usb_ncm_post_connected_once(void)
 {
-    if (s_connected)
-        return;
+    if (s_event_mutex) {
+        xSemaphoreTake(s_event_mutex, portMAX_DELAY);
+    }
 
-    s_connected = true;
-    void *handle = &s_driver;
-    esp_event_post(ETH_EVENT, ETHERNET_EVENT_CONNECTED, &handle, sizeof(handle), 0);
+    portENTER_CRITICAL(&s_state_lock);
+    bool should_post = !s_connected && !s_restarting;
+    portEXIT_CRITICAL(&s_state_lock);
+
+    if (should_post) {
+        void *handle = &s_driver;
+        esp_err_t err = esp_event_post(ETH_EVENT, ETHERNET_EVENT_CONNECTED, &handle, sizeof(handle),
+                                       pdMS_TO_TICKS(USB_NCM_EVENT_POST_TIMEOUT_MS));
+        if (err == ESP_OK) {
+            portENTER_CRITICAL(&s_state_lock);
+            s_connected = true;
+            portEXIT_CRITICAL(&s_state_lock);
+        } else {
+            ESP_LOGE(TAG, "Failed to post ETH_EVENT connected: %s", esp_err_to_name(err));
+        }
+    }
+
+    if (s_event_mutex) {
+        xSemaphoreGive(s_event_mutex);
+    }
+}
+
+static void usb_ncm_post_disconnected_once(void)
+{
+    if (s_event_mutex) {
+        xSemaphoreTake(s_event_mutex, portMAX_DELAY);
+    }
+
+    portENTER_CRITICAL(&s_state_lock);
+    bool should_post = s_connected && !s_restarting;
+    portEXIT_CRITICAL(&s_state_lock);
+
+    if (should_post) {
+        void *handle = &s_driver;
+        esp_err_t err = esp_event_post(ETH_EVENT, ETHERNET_EVENT_DISCONNECTED, &handle, sizeof(handle),
+                                       pdMS_TO_TICKS(USB_NCM_EVENT_POST_TIMEOUT_MS));
+        if (err == ESP_OK) {
+            portENTER_CRITICAL(&s_state_lock);
+            s_connected = false;
+            portEXIT_CRITICAL(&s_state_lock);
+        } else {
+            ESP_LOGE(TAG, "Failed to post ETH_EVENT disconnected: %s", esp_err_to_name(err));
+        }
+    }
+
+    if (s_event_mutex) {
+        xSemaphoreGive(s_event_mutex);
+    }
 }
 
 static void usb_ncm_init_cb(void *ctx)
 {
+    (void)ctx;
+    portENTER_CRITICAL(&s_state_lock);
+    s_suspended = false;
+    portEXIT_CRITICAL(&s_state_lock);
     usb_ncm_post_start_once();
     usb_ncm_post_connected_once();
     ESP_LOGI(TAG, "USB NCM initialized by host");
@@ -204,6 +401,11 @@ static void usb_ncm_start_dhcps_if_needed(void)
 
 esp_netif_t *usb_ncm_netif_create(const taplink_config_t *cfg)
 {
+    if (!s_event_mutex) {
+        s_event_mutex = xSemaphoreCreateMutex();
+        assert(s_event_mutex);
+    }
+
     uint8_t base_mac[6];
     esp_efuse_mac_get_default(base_mac);
     usb_ncm_make_local_mac(s_driver.netif_mac_addr, base_mac, 4);
@@ -213,7 +415,7 @@ esp_netif_t *usb_ncm_netif_create(const taplink_config_t *cfg)
     router_make_ip_info(cfg->usb_subnet, cfg->usb_prefix_len, cfg->dhcp_gw_enabled, &ip_info);
 
     esp_netif_inherent_config_t base_cfg = {
-        .flags = ESP_NETIF_DHCP_SERVER | ESP_NETIF_FLAG_AUTOUP,
+        .flags = ESP_NETIF_DHCP_SERVER,
         .mac = {0},
         .ip_info = &ip_info,
         .get_ip_event = 0,
@@ -252,6 +454,8 @@ esp_netif_t *usb_ncm_netif_create(const taplink_config_t *cfg)
 
 esp_err_t usb_ncm_start(void)
 {
+    usb_ncm_post_start_once();
+
     const tinyusb_config_t tusb_cfg = TINYUSB_DEFAULT_CONFIG(usb_event_cb);
     ESP_ERROR_CHECK(tinyusb_driver_install(&tusb_cfg));
 
@@ -264,8 +468,24 @@ esp_err_t usb_ncm_start(void)
     memcpy(net_cfg.mac_addr, s_driver.usb_mac_addr, 6);
     ESP_ERROR_CHECK(tinyusb_net_init(&net_cfg));
 
-    usb_ncm_post_start_once();
-    usb_ncm_post_connected_once();
+    if (s_event_mutex) {
+        xSemaphoreTake(s_event_mutex, portMAX_DELAY);
+        bool should_post = false;
+        portENTER_CRITICAL(&s_state_lock);
+        should_post = !s_connected && !s_restarting && tud_mounted();
+        portEXIT_CRITICAL(&s_state_lock);
+        if (should_post) {
+            void *handle = &s_driver;
+            esp_err_t err = esp_event_post(ETH_EVENT, ETHERNET_EVENT_CONNECTED, &handle, sizeof(handle),
+                                           pdMS_TO_TICKS(USB_NCM_EVENT_POST_TIMEOUT_MS));
+            if (err == ESP_OK) {
+                portENTER_CRITICAL(&s_state_lock);
+                s_connected = true;
+                portEXIT_CRITICAL(&s_state_lock);
+            }
+        }
+        xSemaphoreGive(s_event_mutex);
+    }
 
     ESP_LOGI(TAG, "USB NCM started");
     return ESP_OK;

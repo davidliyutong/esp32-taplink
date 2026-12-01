@@ -23,6 +23,12 @@ enum
     PORT_FORWARD_CONNECT_TIMEOUT_SEC = 10,
     PORT_FORWARD_IO_TIMEOUT_SEC = 30,
     PORT_FORWARD_IDLE_TIMEOUT_SEC = 1800,
+    PORT_FORWARD_KEEPIDLE_SEC = 30,
+    PORT_FORWARD_KEEPINTVL_SEC = 10,
+    PORT_FORWARD_KEEPCNT = 3,
+    PORT_FORWARD_ACCEPT_ERR_BACKOFF_MS = 200,
+    PORT_FORWARD_ACCEPT_ERR_MAX_BACKOFF_MS = 5000,
+    PORT_FORWARD_RELAY_BUF_SIZE = 1024,
 };
 
 typedef struct
@@ -39,6 +45,12 @@ typedef struct
 {
     port_forward_listener_t *listener;
     int client_fd;
+    uint8_t c2t_buf[PORT_FORWARD_RELAY_BUF_SIZE];
+    size_t c2t_off;
+    size_t c2t_len;
+    uint8_t t2c_buf[PORT_FORWARD_RELAY_BUF_SIZE];
+    size_t t2c_off;
+    size_t t2c_len;
 } port_forward_session_t;
 
 static port_forward_listener_t s_listeners[TAPLINK_MAX_PORT_FORWARDS];
@@ -57,7 +69,7 @@ static void format_ipv4(uint32_t addr, char *out, size_t out_len)
     snprintf(out, out_len, "%u.%u.%u.%u", ip[0], ip[1], ip[2], ip[3]);
 }
 
-static void set_socket_timeouts(int fd)
+static void configure_session_socket(int fd)
 {
     struct timeval timeout = {
         .tv_sec = PORT_FORWARD_IO_TIMEOUT_SEC,
@@ -65,6 +77,26 @@ static void set_socket_timeouts(int fd)
     };
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+
+    int keepalive = 1;
+    int keepidle = PORT_FORWARD_KEEPIDLE_SEC;
+    int keepintvl = PORT_FORWARD_KEEPINTVL_SEC;
+    int keepcnt = PORT_FORWARD_KEEPCNT;
+    int nodelay = 1;
+    setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &keepalive, sizeof(keepalive));
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &keepidle, sizeof(keepidle));
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &keepintvl, sizeof(keepintvl));
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &keepcnt, sizeof(keepcnt));
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+}
+
+static bool set_socket_nonblock(int fd)
+{
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags < 0) {
+        return false;
+    }
+    return fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
 }
 
 static bool restore_socket_flags(int fd, int flags)
@@ -74,6 +106,11 @@ static bool restore_socket_flags(int fd, int flags)
 
 static bool connect_with_timeout(int fd, const struct sockaddr *addr, socklen_t addr_len, int timeout_sec)
 {
+    if (fd < 0 || fd >= FD_SETSIZE) {
+        errno = EINVAL;
+        return false;
+    }
+
     int flags = fcntl(fd, F_GETFL, 0);
     if (flags < 0) {
         return connect(fd, addr, addr_len) == 0;
@@ -125,33 +162,64 @@ static bool connect_with_timeout(int fd, const struct sockaddr *addr, socklen_t 
     return true;
 }
 
-static bool send_all(int fd, const uint8_t *data, int len)
+typedef enum
 {
-    int sent = 0;
-    while (sent < len) {
-        int rc = send(fd, data + sent, len - sent, 0);
-        if (rc < 0 && errno == EINTR) {
-            continue;
+    RELAY_READ_OK = 0,
+    RELAY_READ_EOF,
+    RELAY_READ_ERR,
+} relay_read_result_t;
+
+typedef enum
+{
+    RELAY_WRITE_OK = 0,
+    RELAY_WRITE_BROKEN,
+    RELAY_WRITE_ERR,
+} relay_write_result_t;
+
+static relay_write_result_t flush_buffer_nonblock(int fd, uint8_t *buf, size_t *off, size_t *len)
+{
+    while (*off < *len) {
+        int rc = send(fd, buf + *off, *len - *off, 0);
+        if (rc < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                return RELAY_WRITE_OK;
+            }
+            if (errno == EPIPE) {
+                *off = 0;
+                *len = 0;
+                return RELAY_WRITE_BROKEN;
+            }
+            return RELAY_WRITE_ERR;
         }
-        if (rc <= 0) {
-            return false;
+        if (rc == 0) {
+            return RELAY_WRITE_ERR;
         }
-        sent += rc;
+        *off += (size_t)rc;
     }
-    return true;
+
+    *off = 0;
+    *len = 0;
+    return RELAY_WRITE_OK;
 }
 
-static bool relay_ready_socket(int from_fd, int to_fd)
+static relay_read_result_t read_buffer_nonblock(int fd, uint8_t *buf, size_t buf_size, size_t *off, size_t *len)
 {
-    uint8_t buf[1024];
-    int len = recv(from_fd, buf, sizeof(buf), 0);
-    if (len < 0 && errno == EINTR) {
-        return true;
+    int rc = recv(fd, buf, buf_size, 0);
+    if (rc < 0) {
+        if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
+            return RELAY_READ_OK;
+        }
+        return RELAY_READ_ERR;
     }
-    if (len <= 0) {
-        return false;
+    if (rc == 0) {
+        return RELAY_READ_EOF;
     }
-    return send_all(to_fd, buf, len);
+    *off = 0;
+    *len = (size_t)rc;
+    return RELAY_READ_OK;
 }
 
 static void session_task(void *arg)
@@ -172,7 +240,7 @@ static void session_task(void *arg)
         ESP_LOGW(TAG, "rule %u: target socket failed: errno=%d", listener->index, errno);
         goto done;
     }
-    set_socket_timeouts(target_fd);
+    configure_session_socket(target_fd);
 
     if (!connect_with_timeout(target_fd, (struct sockaddr *)&target, sizeof(target),
                               PORT_FORWARD_CONNECT_TIMEOUT_SEC)) {
@@ -180,31 +248,125 @@ static void session_task(void *arg)
         goto done;
     }
 
+    if (client_fd >= FD_SETSIZE || target_fd >= FD_SETSIZE || !set_socket_nonblock(client_fd) ||
+        !set_socket_nonblock(target_fd)) {
+        ESP_LOGW(TAG, "rule %u: failed to prepare non-blocking relay", listener->index);
+        goto done;
+    }
+
     ESP_LOGI(TAG, "rule %u: session connected", listener->index);
 
+    bool client_eof = false;
+    bool target_eof = false;
+    bool target_shut_wr = false;
+    bool client_shut_wr = false;
+
     while (true) {
+        if (client_eof && session->c2t_len == 0 && !target_shut_wr) {
+            shutdown(target_fd, SHUT_WR);
+            target_shut_wr = true;
+        }
+        if (target_eof && session->t2c_len == 0 && !client_shut_wr) {
+            shutdown(client_fd, SHUT_WR);
+            client_shut_wr = true;
+        }
+        if (target_shut_wr && client_shut_wr) {
+            break;
+        }
+
         fd_set rfds;
+        fd_set wfds;
         FD_ZERO(&rfds);
-        FD_SET(client_fd, &rfds);
-        FD_SET(target_fd, &rfds);
+        FD_ZERO(&wfds);
+
+        if (!client_eof && session->c2t_len == 0) {
+            FD_SET(client_fd, &rfds);
+        } else if (session->c2t_len > 0) {
+            FD_SET(target_fd, &wfds);
+        }
+
+        if (!target_eof && session->t2c_len == 0) {
+            FD_SET(target_fd, &rfds);
+        } else if (session->t2c_len > 0) {
+            FD_SET(client_fd, &wfds);
+        }
+
         int maxfd = client_fd > target_fd ? client_fd : target_fd;
+        bool write_pending = (session->c2t_len > 0) || (session->t2c_len > 0);
         struct timeval timeout = {
-            .tv_sec = PORT_FORWARD_IDLE_TIMEOUT_SEC,
+            .tv_sec = write_pending ? PORT_FORWARD_IO_TIMEOUT_SEC : PORT_FORWARD_IDLE_TIMEOUT_SEC,
             .tv_usec = 0,
         };
 
-        int rc = select(maxfd + 1, &rfds, NULL, NULL, &timeout);
+        int rc = select(maxfd + 1, &rfds, &wfds, NULL, &timeout);
         if (rc < 0 && errno == EINTR) {
             continue;
         }
         if (rc <= 0) {
             break;
         }
-        if (FD_ISSET(client_fd, &rfds) && !relay_ready_socket(client_fd, target_fd)) {
-            break;
+
+        if (session->c2t_len > 0 && FD_ISSET(target_fd, &wfds)) {
+            relay_write_result_t w =
+                flush_buffer_nonblock(target_fd, session->c2t_buf, &session->c2t_off, &session->c2t_len);
+            if (w == RELAY_WRITE_ERR) {
+                break;
+            }
+            if (w == RELAY_WRITE_BROKEN) {
+                client_eof = true;
+                target_shut_wr = true;
+            }
         }
-        if (FD_ISSET(target_fd, &rfds) && !relay_ready_socket(target_fd, client_fd)) {
-            break;
+        if (session->t2c_len > 0 && FD_ISSET(client_fd, &wfds)) {
+            relay_write_result_t w =
+                flush_buffer_nonblock(client_fd, session->t2c_buf, &session->t2c_off, &session->t2c_len);
+            if (w == RELAY_WRITE_ERR) {
+                break;
+            }
+            if (w == RELAY_WRITE_BROKEN) {
+                target_eof = true;
+                client_shut_wr = true;
+            }
+        }
+        if (!client_eof && session->c2t_len == 0 && FD_ISSET(client_fd, &rfds)) {
+            relay_read_result_t r = read_buffer_nonblock(client_fd, session->c2t_buf, sizeof(session->c2t_buf),
+                                                         &session->c2t_off, &session->c2t_len);
+            if (r == RELAY_READ_ERR) {
+                break;
+            }
+            if (r == RELAY_READ_EOF) {
+                client_eof = true;
+            } else if (session->c2t_len > 0) {
+                relay_write_result_t w =
+                    flush_buffer_nonblock(target_fd, session->c2t_buf, &session->c2t_off, &session->c2t_len);
+                if (w == RELAY_WRITE_ERR) {
+                    break;
+                }
+                if (w == RELAY_WRITE_BROKEN) {
+                    client_eof = true;
+                    target_shut_wr = true;
+                }
+            }
+        }
+        if (!target_eof && session->t2c_len == 0 && FD_ISSET(target_fd, &rfds)) {
+            relay_read_result_t r = read_buffer_nonblock(target_fd, session->t2c_buf, sizeof(session->t2c_buf),
+                                                         &session->t2c_off, &session->t2c_len);
+            if (r == RELAY_READ_ERR) {
+                break;
+            }
+            if (r == RELAY_READ_EOF) {
+                target_eof = true;
+            } else if (session->t2c_len > 0) {
+                relay_write_result_t w =
+                    flush_buffer_nonblock(client_fd, session->t2c_buf, &session->t2c_off, &session->t2c_len);
+                if (w == RELAY_WRITE_ERR) {
+                    break;
+                }
+                if (w == RELAY_WRITE_BROKEN) {
+                    target_eof = true;
+                    client_shut_wr = true;
+                }
+            }
         }
     }
 
@@ -226,6 +388,8 @@ static void listener_task(void *arg)
     listen_fd = socket(AF_INET, SOCK_STREAM, IPPROTO_IP);
     if (listen_fd < 0) {
         ESP_LOGE(TAG, "rule %u: listen socket failed: errno=%d", listener->index, errno);
+        vSemaphoreDelete(listener->session_slots);
+        listener->session_slots = NULL;
         vTaskDelete(NULL);
         return;
     }
@@ -245,6 +409,8 @@ static void listener_task(void *arg)
         ESP_LOGE(TAG, "rule %u: bind %s:%u failed: errno=%d", listener->index, bind_ip, listener->rule.listen_port,
                  errno);
         close(listen_fd);
+        vSemaphoreDelete(listener->session_slots);
+        listener->session_slots = NULL;
         vTaskDelete(NULL);
         return;
     }
@@ -252,6 +418,8 @@ static void listener_task(void *arg)
     if (listen(listen_fd, PORT_FORWARD_SESSIONS_PER_RULE) != 0) {
         ESP_LOGE(TAG, "rule %u: listen failed: errno=%d", listener->index, errno);
         close(listen_fd);
+        vSemaphoreDelete(listener->session_slots);
+        listener->session_slots = NULL;
         vTaskDelete(NULL);
         return;
     }
@@ -263,6 +431,9 @@ static void listener_task(void *arg)
     ESP_LOGI(TAG, "rule %u: %s:%u -> %s:%u", listener->index, listen_ip, listener->rule.listen_port, target_ip,
              listener->rule.target_port);
 
+    uint32_t accept_err_count = 0;
+    uint32_t accept_backoff_ms = PORT_FORWARD_ACCEPT_ERR_BACKOFF_MS;
+
     while (true) {
         struct sockaddr_in peer = {0};
         socklen_t peer_len = sizeof(peer);
@@ -271,9 +442,22 @@ static void listener_task(void *arg)
             if (errno == EINTR) {
                 continue;
             }
-            ESP_LOGW(TAG, "rule %u: accept failed: errno=%d", listener->index, errno);
+            accept_err_count++;
+            if (accept_err_count == 1 || (accept_err_count % 10) == 0) {
+                ESP_LOGW(TAG, "rule %u: accept failed (%lux): errno=%d", listener->index,
+                         (unsigned long)accept_err_count, errno);
+            }
+            vTaskDelay(pdMS_TO_TICKS(accept_backoff_ms));
+            if (accept_backoff_ms < PORT_FORWARD_ACCEPT_ERR_MAX_BACKOFF_MS) {
+                accept_backoff_ms *= 2;
+                if (accept_backoff_ms > PORT_FORWARD_ACCEPT_ERR_MAX_BACKOFF_MS) {
+                    accept_backoff_ms = PORT_FORWARD_ACCEPT_ERR_MAX_BACKOFF_MS;
+                }
+            }
             continue;
         }
+        accept_err_count = 0;
+        accept_backoff_ms = PORT_FORWARD_ACCEPT_ERR_BACKOFF_MS;
 
         if (!ip_in_subnet(peer.sin_addr.s_addr, listener->wifi_subnet, listener->wifi_prefix_len)) {
             char peer_ip[16];
@@ -288,7 +472,7 @@ static void listener_task(void *arg)
             close(client_fd);
             continue;
         }
-        set_socket_timeouts(client_fd);
+        configure_session_socket(client_fd);
 
         port_forward_session_t *session = calloc(1, sizeof(*session));
         if (!session) {

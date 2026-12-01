@@ -3,6 +3,7 @@
 #include "esp_event.h"
 #include "esp_log.h"
 #include "esp_netif_net_stack.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "lwip/netif.h"
@@ -38,23 +39,27 @@ typedef struct
     router_lease_iface_t iface;
     uint32_t ip;
     uint8_t mac[6];
-    TickType_t last_seen;
+    int64_t last_seen_us;
 } router_dhcp_lease_slot_t;
 
 static esp_netif_t *s_usb_netif;
 static esp_netif_t *s_wifi_netif;
-static const taplink_config_t *s_cfg;
+static bool s_runtime_cfg_ready;
+static uint32_t s_runtime_usb_subnet;
+static uint8_t s_runtime_usb_prefix_len;
+static uint32_t s_runtime_wifi_subnet;
+static uint8_t s_runtime_wifi_prefix_len;
 static router_dhcp_lease_slot_t s_dhcp_leases[ROUTER_MAX_DHCP_LEASES];
 static portMUX_TYPE s_dhcp_leases_lock = portMUX_INITIALIZER_UNLOCKED;
 
-static TickType_t dhcp_lease_duration_ticks(void)
+static int64_t dhcp_lease_duration_us(void)
 {
-    return pdMS_TO_TICKS((uint32_t)ROUTER_DHCP_LEASE_SECONDS * 1000U);
+    return (int64_t)ROUTER_DHCP_LEASE_SECONDS * 1000000LL;
 }
 
-static bool dhcp_lease_expired(const router_dhcp_lease_slot_t *lease, TickType_t now)
+static bool dhcp_lease_expired(const router_dhcp_lease_slot_t *lease, int64_t now_us)
 {
-    return lease->active && (TickType_t)(now - lease->last_seen) >= dhcp_lease_duration_ticks();
+    return lease->active && (now_us - lease->last_seen_us) >= dhcp_lease_duration_us();
 }
 
 static const char *lease_iface_name(router_lease_iface_t iface)
@@ -80,10 +85,10 @@ static router_lease_iface_t lease_iface_from_netif(esp_netif_t *netif)
     return ROUTER_LEASE_IFACE_UNKNOWN;
 }
 
-static void prune_expired_leases_locked(TickType_t now)
+static void prune_expired_leases_locked(int64_t now_us)
 {
     for (size_t i = 0; i < ROUTER_MAX_DHCP_LEASES; i++) {
-        if (dhcp_lease_expired(&s_dhcp_leases[i], now)) {
+        if (dhcp_lease_expired(&s_dhcp_leases[i], now_us)) {
             s_dhcp_leases[i].active = false;
         }
     }
@@ -102,12 +107,14 @@ static void record_dhcp_lease(router_lease_iface_t iface, uint32_t ip, const uin
         return;
     }
 
-    TickType_t now = xTaskGetTickCount();
+    int64_t now_us = esp_timer_get_time();
     int match = -1;
     int empty = -1;
+    int oldest = 0;
+    int64_t oldest_us = INT64_MAX;
 
     portENTER_CRITICAL(&s_dhcp_leases_lock);
-    prune_expired_leases_locked(now);
+    prune_expired_leases_locked(now_us);
 
     for (size_t i = 0; i < ROUTER_MAX_DHCP_LEASES; i++) {
         router_dhcp_lease_slot_t *lease = &s_dhcp_leases[i];
@@ -117,22 +124,24 @@ static void record_dhcp_lease(router_lease_iface_t iface, uint32_t ip, const uin
             }
             continue;
         }
+        if (lease->last_seen_us < oldest_us) {
+            oldest_us = lease->last_seen_us;
+            oldest = (int)i;
+        }
         if (lease->iface == iface && (lease->ip == ip || memcmp(lease->mac, mac, sizeof(lease->mac)) == 0)) {
             match = (int)i;
             break;
         }
     }
 
-    int slot = match >= 0 ? match : empty;
-    if (slot >= 0) {
-        s_dhcp_leases[slot] = (router_dhcp_lease_slot_t){
-            .active = true,
-            .iface = iface,
-            .ip = ip,
-            .last_seen = now,
-        };
-        memcpy(s_dhcp_leases[slot].mac, mac, sizeof(s_dhcp_leases[slot].mac));
-    }
+    int slot = match >= 0 ? match : (empty >= 0 ? empty : oldest);
+    s_dhcp_leases[slot] = (router_dhcp_lease_slot_t){
+        .active = true,
+        .iface = iface,
+        .ip = ip,
+        .last_seen_us = now_us,
+    };
+    memcpy(s_dhcp_leases[slot].mac, mac, sizeof(s_dhcp_leases[slot].mac));
     portEXIT_CRITICAL(&s_dhcp_leases_lock);
 }
 
@@ -310,24 +319,25 @@ static void append_route_options(uint8_t **opts, uint32_t route_subnet, uint8_t 
 
 void router_append_dhcps_routes(struct netif *netif, u8_t state, u8_t **opts)
 {
-    if (!s_cfg || !netif || !opts || !*opts) {
+    if (!s_runtime_cfg_ready || !netif || !opts || !*opts) {
         return;
     }
     if (state != DHCP_OFFER && state != DHCP_ACK) {
         return;
     }
-    if (router_subnets_overlap(s_cfg->usb_subnet, s_cfg->usb_prefix_len, s_cfg->wifi_subnet, s_cfg->wifi_prefix_len)) {
+    if (router_subnets_overlap(s_runtime_usb_subnet, s_runtime_usb_prefix_len, s_runtime_wifi_subnet,
+                               s_runtime_wifi_prefix_len)) {
         return;
     }
 
     if (s_usb_netif && netif == esp_netif_get_netif_impl(s_usb_netif)) {
         esp_netif_ip_info_t ip_info;
-        router_make_ip_info(s_cfg->usb_subnet, s_cfg->usb_prefix_len, true, &ip_info);
-        append_route_options(opts, s_cfg->wifi_subnet, s_cfg->wifi_prefix_len, ip_info.ip.addr);
+        router_make_ip_info(s_runtime_usb_subnet, s_runtime_usb_prefix_len, true, &ip_info);
+        append_route_options(opts, s_runtime_wifi_subnet, s_runtime_wifi_prefix_len, ip_info.ip.addr);
     } else if (s_wifi_netif && netif == esp_netif_get_netif_impl(s_wifi_netif)) {
         esp_netif_ip_info_t ip_info;
-        router_make_ip_info(s_cfg->wifi_subnet, s_cfg->wifi_prefix_len, true, &ip_info);
-        append_route_options(opts, s_cfg->usb_subnet, s_cfg->usb_prefix_len, ip_info.ip.addr);
+        router_make_ip_info(s_runtime_wifi_subnet, s_runtime_wifi_prefix_len, true, &ip_info);
+        append_route_options(opts, s_runtime_usb_subnet, s_runtime_usb_prefix_len, ip_info.ip.addr);
     }
 }
 
@@ -342,7 +352,9 @@ s16_t router_observe_dhcps_state(struct dhcps_msg *msg, u16_t len, s16_t state)
     if (state == DHCPS_STATE_RELEASE_LOCAL || state == DHCPS_STATE_DECLINE_LOCAL || state == DHCPS_STATE_NAK_LOCAL) {
         uint32_t ciaddr = 0;
         memcpy(&ciaddr, msg->ciaddr, sizeof(ciaddr));
-        remove_dhcp_lease(ciaddr, msg->chaddr);
+        if (state != DHCPS_STATE_NAK_LOCAL || ciaddr != 0) {
+            remove_dhcp_lease(ciaddr, msg->chaddr);
+        }
     }
 
     return state;
@@ -352,7 +364,11 @@ esp_err_t router_start(esp_netif_t *usb_netif, esp_netif_t *wifi_netif, const ta
 {
     s_usb_netif = usb_netif;
     s_wifi_netif = wifi_netif;
-    s_cfg = cfg;
+    s_runtime_usb_subnet = cfg->usb_subnet;
+    s_runtime_usb_prefix_len = cfg->usb_prefix_len;
+    s_runtime_wifi_subnet = cfg->wifi_subnet;
+    s_runtime_wifi_prefix_len = cfg->wifi_prefix_len;
+    s_runtime_cfg_ready = true;
     clear_dhcp_leases();
     ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_AP_STAIPASSIGNED, dhcp_assigned_handler, NULL));
 
@@ -387,12 +403,12 @@ size_t router_get_dhcp_leases(router_dhcp_lease_t *out, size_t max_leases)
         return 0;
     }
 
-    TickType_t now = xTaskGetTickCount();
-    TickType_t lease_ticks = dhcp_lease_duration_ticks();
+    int64_t now_us = esp_timer_get_time();
+    int64_t lease_us = dhcp_lease_duration_us();
     size_t count = 0;
 
     portENTER_CRITICAL(&s_dhcp_leases_lock);
-    prune_expired_leases_locked(now);
+    prune_expired_leases_locked(now_us);
 
     for (size_t i = 0; i < ROUTER_MAX_DHCP_LEASES && count < max_leases; i++) {
         router_dhcp_lease_slot_t *lease = &s_dhcp_leases[i];
@@ -400,12 +416,12 @@ size_t router_get_dhcp_leases(router_dhcp_lease_t *out, size_t max_leases)
             continue;
         }
 
-        TickType_t elapsed = now - lease->last_seen;
-        TickType_t remaining = elapsed >= lease_ticks ? 0 : lease_ticks - elapsed;
+        int64_t elapsed_us = now_us - lease->last_seen_us;
+        int64_t remaining_us = elapsed_us >= lease_us ? 0 : lease_us - elapsed_us;
         out[count] = (router_dhcp_lease_t){
             .ip = lease->ip,
             .iface = lease_iface_name(lease->iface),
-            .expires_in_seconds = remaining / configTICK_RATE_HZ,
+            .expires_in_seconds = (uint32_t)(remaining_us / 1000000LL),
         };
         memcpy(out[count].mac, lease->mac, sizeof(out[count].mac));
         count++;

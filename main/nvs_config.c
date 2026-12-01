@@ -100,7 +100,7 @@ static void config_sanitize(taplink_config_t *cfg)
     for (int i = 0; i < TAPLINK_MAX_PORT_FORWARDS; i++) {
         port_forward_rule_t *rule = &cfg->port_forwards[i];
         if (!rule->enabled) {
-            memset(rule, 0, sizeof(*rule));
+            rule->enabled = 0;
             continue;
         }
 

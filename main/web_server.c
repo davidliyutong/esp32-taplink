@@ -23,6 +23,7 @@
 
 static const char *TAG = "web";
 static taplink_config_t *s_cfg;
+static volatile bool s_reboot_scheduled;
 
 /* ---- Log ring buffer ---- */
 
@@ -32,25 +33,33 @@ static taplink_config_t *s_cfg;
 static char s_log_buf[LOG_LINES][LOG_LINE_LEN];
 static int s_log_head;
 static int s_log_count;
-static SemaphoreHandle_t s_log_mutex;
+static portMUX_TYPE s_log_lock = portMUX_INITIALIZER_UNLOCKED;
 
 static int log_vprintf(const char *fmt, va_list args)
 {
-    va_list copy;
-    va_copy(copy, args);
+    if (!xPortInIsrContext()) {
+        char line[LOG_LINE_LEN];
+        va_list copy;
+        va_copy(copy, args);
+        int written = vsnprintf(line, sizeof(line), fmt, copy);
+        va_end(copy);
 
-    if (s_log_mutex && xSemaphoreTake(s_log_mutex, pdMS_TO_TICKS(10)) == pdTRUE) {
-        vsnprintf(s_log_buf[s_log_head], LOG_LINE_LEN, fmt, copy);
-        int len = strlen(s_log_buf[s_log_head]);
-        while (len > 0 && (s_log_buf[s_log_head][len - 1] == '\n' || s_log_buf[s_log_head][len - 1] == '\r'))
-            s_log_buf[s_log_head][--len] = '\0';
-        s_log_head = (s_log_head + 1) % LOG_LINES;
-        if (s_log_count < LOG_LINES)
-            s_log_count++;
-        xSemaphoreGive(s_log_mutex);
+        if (written > 0) {
+            int len = written >= LOG_LINE_LEN ? (LOG_LINE_LEN - 1) : written;
+            while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) {
+                line[--len] = '\0';
+            }
+
+            portENTER_CRITICAL(&s_log_lock);
+            memcpy(s_log_buf[s_log_head], line, (size_t)len + 1);
+            s_log_head = (s_log_head + 1) % LOG_LINES;
+            if (s_log_count < LOG_LINES) {
+                s_log_count++;
+            }
+            portEXIT_CRITICAL(&s_log_lock);
+        }
     }
 
-    va_end(copy);
     return vprintf(fmt, args);
 }
 
@@ -69,8 +78,12 @@ static const uint8_t B64[256] = {
 
 static int b64_decode(const char *in, size_t in_len, char *out, size_t out_max)
 {
+    if (out_max == 0) {
+        return 0;
+    }
+
     size_t out_len = 0;
-    for (size_t i = 0; i + 3 < in_len && out_len + 3 <= out_max; i += 4) {
+    for (size_t i = 0; i + 3 < in_len && out_len + 3 < out_max; i += 4) {
         uint32_t v = (B64[(uint8_t)in[i]] << 18) | (B64[(uint8_t)in[i + 1]] << 12) | (B64[(uint8_t)in[i + 2]] << 6) |
                      B64[(uint8_t)in[i + 3]];
         out[out_len++] = (v >> 16) & 0xFF;
@@ -79,9 +92,8 @@ static int b64_decode(const char *in, size_t in_len, char *out, size_t out_max)
         if (in[i + 3] != '=')
             out[out_len++] = v & 0xFF;
     }
-    if (out_len < out_max)
-        out[out_len] = '\0';
-    return out_len;
+    out[out_len] = '\0';
+    return (int)out_len;
 }
 
 /* ---- Auth check ---- */
@@ -99,11 +111,19 @@ static bool check_auth(httpd_req_t *req)
         return false;
 
     char decoded[128];
-    b64_decode(auth + 6, strlen(auth + 6), decoded, sizeof(decoded));
+    int dec_len = b64_decode(auth + 6, strlen(auth + 6), decoded, sizeof(decoded));
 
     char expected[140];
-    snprintf(expected, sizeof(expected), "admin:%s", s_cfg->admin_password);
-    return strcmp(decoded, expected) == 0;
+    int exp_len = snprintf(expected, sizeof(expected), "admin:%s", s_cfg->admin_password);
+    if (exp_len <= 0 || exp_len >= (int)sizeof(expected) || dec_len != exp_len) {
+        return false;
+    }
+
+    uint8_t diff = 0;
+    for (int i = 0; i < exp_len; i++) {
+        diff |= (uint8_t)(decoded[i] ^ expected[i]);
+    }
+    return diff == 0;
 }
 
 static esp_err_t send_auth_required(httpd_req_t *req)
@@ -135,19 +155,34 @@ static void url_decode(char *dst, const char *src, size_t dst_max)
 
 static bool get_form_value(const char *body, const char *key, char *out, size_t out_max)
 {
+    if (!body || !key || !out || out_max == 0) {
+        return false;
+    }
+
     char search[64];
-    snprintf(search, sizeof(search), "%s=", key);
-    const char *p = strstr(body, search);
-    if (!p)
+    int search_len = snprintf(search, sizeof(search), "%s=", key);
+    if (search_len <= 0 || search_len >= (int)sizeof(search)) {
         return false;
-    if (p != body && *(p - 1) != '&')
+    }
+
+    const char *p = body;
+    while ((p = strstr(p, search)) != NULL) {
+        if (p == body || *(p - 1) == '&') {
+            break;
+        }
+        p += 1;
+    }
+    if (!p) {
         return false;
-    p += strlen(search);
+    }
+
+    p += search_len;
     const char *end = strchr(p, '&');
     size_t len = end ? (size_t)(end - p) : strlen(p);
-    if (len >= out_max)
-        len = out_max - 1;
     char encoded[256];
+    if (len >= sizeof(encoded)) {
+        len = sizeof(encoded) - 1;
+    }
     memcpy(encoded, p, len);
     encoded[len] = '\0';
     url_decode(out, encoded, out_max);
@@ -225,7 +260,7 @@ static esp_err_t send_chunkf(httpd_req_t *req, const char *fmt, ...)
     return httpd_resp_send_chunk(req, buf, len);
 }
 
-static void html_escape_chunk(httpd_req_t *req, const char *src)
+static esp_err_t html_escape_chunk(httpd_req_t *req, const char *src)
 {
     char buf[512];
     size_t di = 0;
@@ -257,7 +292,10 @@ static void html_escape_chunk(httpd_req_t *req, const char *src)
         if (esc) {
             if (di + elen >= sizeof(buf) - 1) {
                 buf[di] = '\0';
-                httpd_resp_send_chunk(req, buf, di);
+                esp_err_t err = httpd_resp_send_chunk(req, buf, di);
+                if (err != ESP_OK) {
+                    return err;
+                }
                 di = 0;
             }
             memcpy(buf + di, esc, elen);
@@ -267,14 +305,18 @@ static void html_escape_chunk(httpd_req_t *req, const char *src)
         }
         if (di >= sizeof(buf) - 8) {
             buf[di] = '\0';
-            httpd_resp_send_chunk(req, buf, di);
+            esp_err_t err = httpd_resp_send_chunk(req, buf, di);
+            if (err != ESP_OK) {
+                return err;
+            }
             di = 0;
         }
     }
     if (di > 0) {
         buf[di] = '\0';
-        httpd_resp_send_chunk(req, buf, di);
+        return httpd_resp_send_chunk(req, buf, di);
     }
+    return ESP_OK;
 }
 
 static esp_err_t style_handler(httpd_req_t *req)
@@ -289,16 +331,20 @@ static esp_err_t send_page_start(httpd_req_t *req, const char *active, bool refr
 {
     httpd_resp_set_type(req, "text/html");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    esp_err_t err;
     if (refresh) {
-        httpd_resp_send_chunk(req,
-                              "<!DOCTYPE html><html><head><meta charset='utf-8'>"
-                              "<meta http-equiv='refresh' content='15'>"
-                              "<meta name='viewport' content='width=device-width,initial-scale=1'>"
-                              "<title>ESP32-TapLink</title>"
-                              "<link rel='stylesheet' href='/style.css'></head><body><main>",
-                              HTTPD_RESP_USE_STRLEN);
+        err = httpd_resp_send_chunk(req,
+                                    "<!DOCTYPE html><html><head><meta charset='utf-8'>"
+                                    "<meta http-equiv='refresh' content='15'>"
+                                    "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+                                    "<title>ESP32-TapLink</title>"
+                                    "<link rel='stylesheet' href='/style.css'></head><body><main>",
+                                    HTTPD_RESP_USE_STRLEN);
     } else {
-        httpd_resp_send_chunk(req, HTML_HEADER, HTTPD_RESP_USE_STRLEN);
+        err = httpd_resp_send_chunk(req, HTML_HEADER, HTTPD_RESP_USE_STRLEN);
+    }
+    if (err != ESP_OK) {
+        return err;
     }
 
     return send_chunkf(req,
@@ -454,8 +500,9 @@ static bool parse_subnet_text(const char *subnet_str, uint32_t *subnet, uint8_t 
         return false;
     }
 
-    int pfx = atoi(slash + 1);
-    if (pfx < 8 || pfx > 29) {
+    char *end = NULL;
+    long pfx = strtol(slash + 1, &end, 10);
+    if (*(slash + 1) == '\0' || (end && *end != '\0') || pfx < 8 || pfx > 29) {
         return false;
     }
 
@@ -714,6 +761,12 @@ static esp_err_t config_post_handler(httpd_req_t *req)
     if (!check_auth(req))
         return send_auth_required(req);
 
+    if (s_reboot_scheduled) {
+        httpd_resp_set_status(req, "503 Service Unavailable");
+        httpd_resp_send(req, "Reboot in progress", HTTPD_RESP_USE_STRLEN);
+        return ESP_FAIL;
+    }
+
     char body[2048];
     if (read_form_body(req, body, sizeof(body)) != ESP_OK) {
         return ESP_FAIL;
@@ -774,12 +827,24 @@ static esp_err_t config_post_handler(httpd_req_t *req)
 
     char txp_val[8];
     if (get_form_value(body, "wifi_txp", txp_val, sizeof(txp_val))) {
-        new_cfg.wifi_tx_power = (int8_t)atoi(txp_val);
+        char *end = NULL;
+        long txp = strtol(txp_val, &end, 10);
+        if (!txp_val[0] || (end && *end) || txp < 8 || txp > 80) {
+            httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid WiFi TX power");
+            return ESP_FAIL;
+        }
+        new_cfg.wifi_tx_power = (int8_t)txp;
     }
 
-    char ch_val[4];
+    char ch_val[8];
     if (get_form_value(body, "wifi_ch", ch_val, sizeof(ch_val))) {
-        new_cfg.wifi_channel = (uint8_t)atoi(ch_val);
+        char *end = NULL;
+        long ch = strtol(ch_val, &end, 10);
+        if (!ch_val[0] || (end && *end) || ch < 0 || ch > 13) {
+            httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid WiFi channel");
+            return ESP_FAIL;
+        }
+        new_cfg.wifi_channel = (uint8_t)ch;
     }
 
     if (strlen(new_cfg.wifi_ssid) == 0) {
@@ -794,6 +859,24 @@ static esp_err_t config_post_handler(httpd_req_t *req)
                                new_cfg.wifi_prefix_len)) {
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "USB and WiFi subnets must not overlap");
         return ESP_FAIL;
+    }
+
+    uint32_t usb_mask = router_prefix_to_netmask(new_cfg.usb_prefix_len);
+    uint32_t usb_network = new_cfg.usb_subnet & usb_mask;
+    uint32_t usb_gateway = usb_network | htonl(1);
+    uint32_t usb_broadcast = usb_network | ~usb_mask;
+    for (int i = 0; i < TAPLINK_MAX_PORT_FORWARDS; i++) {
+        const port_forward_rule_t *rule = &new_cfg.port_forwards[i];
+        if (!rule->enabled) {
+            continue;
+        }
+        if (!ip_in_subnet(rule->target_ip, new_cfg.usb_subnet, new_cfg.usb_prefix_len) ||
+            rule->target_ip == usb_network || rule->target_ip == usb_gateway || rule->target_ip == usb_broadcast) {
+            httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST,
+                                "Enabled port-forward rules conflict with the new USB subnet; update or disable them "
+                                "first");
+            return ESP_FAIL;
+        }
     }
 
     esp_err_t err = config_save(&new_cfg);
@@ -864,6 +947,12 @@ static esp_err_t port_forward_post_handler(httpd_req_t *req)
     if (!check_auth(req))
         return send_auth_required(req);
 
+    if (s_reboot_scheduled) {
+        httpd_resp_set_status(req, "503 Service Unavailable");
+        httpd_resp_send(req, "Reboot in progress", HTTPD_RESP_USE_STRLEN);
+        return ESP_FAIL;
+    }
+
     char body[2048];
     if (read_form_body(req, body, sizeof(body)) != ESP_OK) {
         return ESP_FAIL;
@@ -919,6 +1008,24 @@ static void reboot_task(void *arg)
     }
 }
 
+static void schedule_reboot(const char *task_name)
+{
+    if (s_reboot_scheduled) {
+        return;
+    }
+    s_reboot_scheduled = true;
+
+    BaseType_t task_ok = xTaskCreate(reboot_task, task_name, 3072, NULL, 5, NULL);
+    if (task_ok != pdPASS) {
+        ESP_LOGW(TAG, "Failed to create reboot task (%s), resetting inline", task_name);
+        trigger_rtc_reset(3000);
+        usb_ncm_prepare_restart();
+        while (true) {
+            vTaskDelay(pdMS_TO_TICKS(1000));
+        }
+    }
+}
+
 static esp_err_t reboot_post_handler(httpd_req_t *req)
 {
     if (!check_auth(req))
@@ -936,14 +1043,7 @@ static esp_err_t reboot_post_handler(httpd_req_t *req)
     snprintf(location, sizeof(location), "/rebooting?return=%s", return_path);
     send_redirect(req, location);
 
-    BaseType_t task_ok = xTaskCreate(reboot_task, "web_reboot", 3072, NULL, 5, NULL);
-    if (task_ok != pdPASS) {
-        trigger_rtc_reset(3000);
-        usb_ncm_prepare_restart();
-        while (true) {
-            vTaskDelay(pdMS_TO_TICKS(1000));
-        }
-    }
+    schedule_reboot("web_reboot");
     return ESP_OK;
 }
 
@@ -995,44 +1095,114 @@ typedef struct
     int netif_count;
     arp_diag_t arps[16];
     int arp_count;
+} diag_lwip_data_t;
+
+typedef struct
+{
+    diag_lwip_data_t data;
     SemaphoreHandle_t done;
+    portMUX_TYPE lock;
+    int refs;
+    bool completed;
 } diag_lwip_ctx_t;
+
+#define DIAG_LWIP_TIMEOUT_MS 2000
+
+static void diag_ctx_release(diag_lwip_ctx_t *ctx)
+{
+    bool last = false;
+    portENTER_CRITICAL(&ctx->lock);
+    if (--ctx->refs == 0) {
+        last = true;
+    }
+    portEXIT_CRITICAL(&ctx->lock);
+
+    if (last) {
+        if (ctx->done) {
+            vSemaphoreDelete(ctx->done);
+        }
+        free(ctx);
+    }
+}
 
 static void diag_collect_fn(void *arg)
 {
     diag_lwip_ctx_t *ctx = (diag_lwip_ctx_t *)arg;
 
-    ctx->netif_count = 0;
+    ctx->data.netif_count = 0;
     struct netif *n;
     NETIF_FOREACH(n)
     {
-        if (ctx->netif_count >= 8)
+        if (ctx->data.netif_count >= 8)
             break;
-        netif_diag_t *d = &ctx->netifs[ctx->netif_count];
+        netif_diag_t *d = &ctx->data.netifs[ctx->data.netif_count];
         snprintf(d->name, sizeof(d->name), "%c%c%d", n->name[0], n->name[1], n->num);
         d->ip = netif_ip4_addr(n)->addr;
         d->netmask = netif_ip4_netmask(n)->addr;
         memcpy(d->mac, n->hwaddr, 6);
         d->up = !!(n->flags & NETIF_FLAG_UP);
         d->link_up = !!(n->flags & NETIF_FLAG_LINK_UP);
-        ctx->netif_count++;
+        ctx->data.netif_count++;
     }
 
-    ctx->arp_count = 0;
-    for (size_t i = 0; i < ARP_TABLE_SIZE && ctx->arp_count < 16; i++) {
+    ctx->data.arp_count = 0;
+    for (size_t i = 0; i < ARP_TABLE_SIZE && ctx->data.arp_count < 16; i++) {
         ip4_addr_t *ip = NULL;
         struct netif *netif = NULL;
         struct eth_addr *mac = NULL;
         if (etharp_get_entry(i, &ip, &netif, &mac)) {
-            arp_diag_t *a = &ctx->arps[ctx->arp_count];
+            arp_diag_t *a = &ctx->data.arps[ctx->data.arp_count];
             a->ip = ip->addr;
             memcpy(a->mac, mac->addr, 6);
             snprintf(a->netif_name, sizeof(a->netif_name), "%c%c%d", netif->name[0], netif->name[1], netif->num);
-            ctx->arp_count++;
+            ctx->data.arp_count++;
         }
     }
 
+    portENTER_CRITICAL(&ctx->lock);
+    ctx->completed = true;
+    portEXIT_CRITICAL(&ctx->lock);
+
     xSemaphoreGive(ctx->done);
+    diag_ctx_release(ctx);
+}
+
+static bool diag_collect_lwip_snapshot(diag_lwip_data_t *out)
+{
+    memset(out, 0, sizeof(*out));
+    diag_lwip_ctx_t *ctx = calloc(1, sizeof(*ctx));
+    if (!ctx) {
+        return false;
+    }
+    ctx->done = xSemaphoreCreateBinary();
+    if (!ctx->done) {
+        free(ctx);
+        return false;
+    }
+    ctx->lock = (portMUX_TYPE)portMUX_INITIALIZER_UNLOCKED;
+    ctx->refs = 2;
+
+    if (tcpip_callback(diag_collect_fn, ctx) != ERR_OK) {
+        ctx->refs = 1;
+        diag_ctx_release(ctx);
+        return false;
+    }
+
+    xSemaphoreTake(ctx->done, pdMS_TO_TICKS(DIAG_LWIP_TIMEOUT_MS));
+
+    bool completed = false;
+    portENTER_CRITICAL(&ctx->lock);
+    completed = ctx->completed;
+    portEXIT_CRITICAL(&ctx->lock);
+
+    if (completed) {
+        *out = ctx->data;
+    } else {
+        ESP_LOGW(TAG, "Diagnostics lwIP snapshot timed out");
+    }
+
+    diag_ctx_release(ctx);
+    return completed;
 }
 
 static esp_err_t diag_handler(httpd_req_t *req)
@@ -1040,112 +1210,174 @@ static esp_err_t diag_handler(httpd_req_t *req)
     if (!check_auth(req))
         return send_auth_required(req);
 
-    diag_lwip_ctx_t lwip_ctx = {.done = xSemaphoreCreateBinary()};
-    if (lwip_ctx.done) {
-        if (tcpip_callback(diag_collect_fn, &lwip_ctx) == ERR_OK)
-            xSemaphoreTake(lwip_ctx.done, portMAX_DELAY);
-        vSemaphoreDelete(lwip_ctx.done);
-    }
+    diag_lwip_data_t lwip_data;
+    diag_collect_lwip_snapshot(&lwip_data);
 
     wifi_sta_list_t sta_list = {0};
     esp_wifi_ap_get_sta_list(&sta_list);
 
-    send_page_start(req, "diag", true);
+    if (send_page_start(req, "diag", true) != ESP_OK) {
+        return ESP_FAIL;
+    }
 
     /* Network interfaces */
-    httpd_resp_send_chunk(req,
-                          "<div class='card'><h1>Diagnostics</h1>"
-                          "<h2>Network Interfaces</h2><div class='table-wrap'>"
-                          "<table><tr><th>Name</th><th>IP</th><th>MAC</th><th>State</th></tr>",
-                          HTTPD_RESP_USE_STRLEN);
-    for (int i = 0; i < lwip_ctx.netif_count; i++) {
-        netif_diag_t *d = &lwip_ctx.netifs[i];
+    if (httpd_resp_send_chunk(req,
+                              "<div class='card'><h1>Diagnostics</h1>"
+                              "<h2>Network Interfaces</h2><div class='table-wrap'>"
+                              "<table><tr><th>Name</th><th>IP</th><th>MAC</th><th>State</th></tr>",
+                              HTTPD_RESP_USE_STRLEN) != ESP_OK) {
+        return ESP_FAIL;
+    }
+    for (int i = 0; i < lwip_data.netif_count; i++) {
+        netif_diag_t *d = &lwip_data.netifs[i];
         uint8_t *ip = (uint8_t *)&d->ip;
         uint8_t *m = d->mac;
-        send_chunkf(req,
-                    "<tr><td>%s</td><td>%d.%d.%d.%d</td>"
-                    "<td>%02x:%02x:%02x:%02x:%02x:%02x</td>"
-                    "<td class='%s'>%s%s</td></tr>",
-                    d->name, ip[0], ip[1], ip[2], ip[3], m[0], m[1], m[2], m[3], m[4], m[5],
-                    (d->up && d->link_up) ? "ok" : "bad", d->up ? "UP" : "DOWN", d->link_up ? " LINK" : "");
+        if (send_chunkf(req,
+                        "<tr><td>%s</td><td>%d.%d.%d.%d</td>"
+                        "<td>%02x:%02x:%02x:%02x:%02x:%02x</td>"
+                        "<td class='%s'>%s%s</td></tr>",
+                        d->name, ip[0], ip[1], ip[2], ip[3], m[0], m[1], m[2], m[3], m[4], m[5],
+                        (d->up && d->link_up) ? "ok" : "bad", d->up ? "UP" : "DOWN",
+                        d->link_up ? " LINK" : "") != ESP_OK) {
+            return ESP_FAIL;
+        }
     }
-    httpd_resp_send_chunk(req, "</table></div>", HTTPD_RESP_USE_STRLEN);
+    if (httpd_resp_send_chunk(req, "</table></div>", HTTPD_RESP_USE_STRLEN) != ESP_OK) {
+        return ESP_FAIL;
+    }
 
     /* USB NCM */
-    send_chunkf(req,
-                "<h2>USB NCM</h2>"
-                "<table><tr><th>Status</th><th>RX pkts</th><th>TX pkts</th></tr>"
-                "<tr><td class='%s'>%s</td><td>%lu</td><td>%lu</td></tr></table>",
-                usb_ncm_is_connected() ? "ok" : "bad", usb_ncm_is_connected() ? "Connected" : "Disconnected",
-                (unsigned long)usb_ncm_get_rx_count(), (unsigned long)usb_ncm_get_tx_count());
+    if (send_chunkf(req,
+                    "<h2>USB NCM</h2>"
+                    "<table><tr><th>Status</th><th>RX pkts</th><th>TX pkts</th></tr>"
+                    "<tr><td class='%s'>%s</td><td>%lu</td><td>%lu</td></tr></table>",
+                    usb_ncm_is_connected() ? "ok" : "bad", usb_ncm_is_connected() ? "Connected" : "Disconnected",
+                    (unsigned long)usb_ncm_get_rx_count(), (unsigned long)usb_ncm_get_tx_count()) != ESP_OK) {
+        return ESP_FAIL;
+    }
 
     /* WiFi stations */
-    send_chunkf(req, "<h2>WiFi Stations (%d)</h2>", sta_list.num);
+    if (send_chunkf(req, "<h2>WiFi Stations (%d)</h2>", sta_list.num) != ESP_OK) {
+        return ESP_FAIL;
+    }
     if (sta_list.num == 0) {
-        httpd_resp_send_chunk(req, "<p class='empty'>None</p>", HTTPD_RESP_USE_STRLEN);
+        if (httpd_resp_send_chunk(req, "<p class='empty'>None</p>", HTTPD_RESP_USE_STRLEN) != ESP_OK) {
+            return ESP_FAIL;
+        }
     } else {
-        httpd_resp_send_chunk(req, "<table><tr><th>MAC</th><th>RSSI</th></tr>", HTTPD_RESP_USE_STRLEN);
+        if (httpd_resp_send_chunk(req, "<table><tr><th>MAC</th><th>RSSI</th></tr>", HTTPD_RESP_USE_STRLEN) != ESP_OK) {
+            return ESP_FAIL;
+        }
         for (int i = 0; i < sta_list.num; i++) {
             uint8_t *m = sta_list.sta[i].mac;
-            send_chunkf(req, "<tr><td>%02x:%02x:%02x:%02x:%02x:%02x</td><td>%d</td></tr>", m[0], m[1], m[2], m[3], m[4],
-                        m[5], sta_list.sta[i].rssi);
+            if (send_chunkf(req, "<tr><td>%02x:%02x:%02x:%02x:%02x:%02x</td><td>%d</td></tr>", m[0], m[1], m[2], m[3],
+                            m[4], m[5], sta_list.sta[i].rssi) != ESP_OK) {
+                return ESP_FAIL;
+            }
         }
-        httpd_resp_send_chunk(req, "</table>", HTTPD_RESP_USE_STRLEN);
+        if (httpd_resp_send_chunk(req, "</table>", HTTPD_RESP_USE_STRLEN) != ESP_OK) {
+            return ESP_FAIL;
+        }
     }
 
     /* DHCP leases */
     router_dhcp_lease_t leases[ROUTER_MAX_DHCP_LEASES];
     size_t ccnt = router_get_dhcp_leases(leases, ROUTER_MAX_DHCP_LEASES);
-    send_chunkf(req, "<h2>DHCP Leases (%u)</h2>", (unsigned)ccnt);
+    if (send_chunkf(req, "<h2>DHCP Leases (%u)</h2>", (unsigned)ccnt) != ESP_OK) {
+        return ESP_FAIL;
+    }
     if (ccnt == 0) {
-        httpd_resp_send_chunk(req, "<p class='empty'>None</p>", HTTPD_RESP_USE_STRLEN);
+        if (httpd_resp_send_chunk(req, "<p class='empty'>None</p>", HTTPD_RESP_USE_STRLEN) != ESP_OK) {
+            return ESP_FAIL;
+        }
     } else {
-        httpd_resp_send_chunk(req, "<table><tr><th>If</th><th>IP</th><th>MAC</th><th>Expires</th></tr>",
-                              HTTPD_RESP_USE_STRLEN);
+        if (httpd_resp_send_chunk(req, "<table><tr><th>If</th><th>IP</th><th>MAC</th><th>Expires</th></tr>",
+                                  HTTPD_RESP_USE_STRLEN) != ESP_OK) {
+            return ESP_FAIL;
+        }
         for (size_t i = 0; i < ccnt; i++) {
             uint8_t *ip = (uint8_t *)&leases[i].ip;
             uint8_t *m = leases[i].mac;
             char expires[16];
             format_duration(leases[i].expires_in_seconds, expires, sizeof(expires));
-            send_chunkf(req,
-                        "<tr><td>%s</td><td>%d.%d.%d.%d</td>"
-                        "<td>%02x:%02x:%02x:%02x:%02x:%02x</td><td>%s</td></tr>",
-                        leases[i].iface, ip[0], ip[1], ip[2], ip[3], m[0], m[1], m[2], m[3], m[4], m[5], expires);
+            if (send_chunkf(req,
+                            "<tr><td>%s</td><td>%d.%d.%d.%d</td>"
+                            "<td>%02x:%02x:%02x:%02x:%02x:%02x</td><td>%s</td></tr>",
+                            leases[i].iface, ip[0], ip[1], ip[2], ip[3], m[0], m[1], m[2], m[3], m[4], m[5],
+                            expires) != ESP_OK) {
+                return ESP_FAIL;
+            }
         }
-        httpd_resp_send_chunk(req, "</table>", HTTPD_RESP_USE_STRLEN);
+        if (httpd_resp_send_chunk(req, "</table>", HTTPD_RESP_USE_STRLEN) != ESP_OK) {
+            return ESP_FAIL;
+        }
     }
 
     /* ARP table */
-    send_chunkf(req, "<h2>ARP Table (%d)</h2>", lwip_ctx.arp_count);
-    if (lwip_ctx.arp_count == 0) {
-        httpd_resp_send_chunk(req, "<p class='empty'>Empty</p>", HTTPD_RESP_USE_STRLEN);
-    } else {
-        httpd_resp_send_chunk(req, "<table><tr><th>IP</th><th>MAC</th><th>Netif</th></tr>", HTTPD_RESP_USE_STRLEN);
-        for (int i = 0; i < lwip_ctx.arp_count; i++) {
-            uint8_t *ip = (uint8_t *)&lwip_ctx.arps[i].ip;
-            uint8_t *m = lwip_ctx.arps[i].mac;
-            send_chunkf(req,
-                        "<tr><td>%d.%d.%d.%d</td>"
-                        "<td>%02x:%02x:%02x:%02x:%02x:%02x</td>"
-                        "<td>%s</td></tr>",
-                        ip[0], ip[1], ip[2], ip[3], m[0], m[1], m[2], m[3], m[4], m[5], lwip_ctx.arps[i].netif_name);
+    if (send_chunkf(req, "<h2>ARP Table (%d)</h2>", lwip_data.arp_count) != ESP_OK) {
+        return ESP_FAIL;
+    }
+    if (lwip_data.arp_count == 0) {
+        if (httpd_resp_send_chunk(req, "<p class='empty'>Empty</p>", HTTPD_RESP_USE_STRLEN) != ESP_OK) {
+            return ESP_FAIL;
         }
-        httpd_resp_send_chunk(req, "</table>", HTTPD_RESP_USE_STRLEN);
+    } else {
+        if (httpd_resp_send_chunk(req, "<table><tr><th>IP</th><th>MAC</th><th>Netif</th></tr>",
+                                  HTTPD_RESP_USE_STRLEN) != ESP_OK) {
+            return ESP_FAIL;
+        }
+        for (int i = 0; i < lwip_data.arp_count; i++) {
+            uint8_t *ip = (uint8_t *)&lwip_data.arps[i].ip;
+            uint8_t *m = lwip_data.arps[i].mac;
+            if (send_chunkf(req,
+                            "<tr><td>%d.%d.%d.%d</td>"
+                            "<td>%02x:%02x:%02x:%02x:%02x:%02x</td>"
+                            "<td>%s</td></tr>",
+                            ip[0], ip[1], ip[2], ip[3], m[0], m[1], m[2], m[3], m[4], m[5],
+                            lwip_data.arps[i].netif_name) != ESP_OK) {
+                return ESP_FAIL;
+            }
+        }
+        if (httpd_resp_send_chunk(req, "</table>", HTTPD_RESP_USE_STRLEN) != ESP_OK) {
+            return ESP_FAIL;
+        }
     }
 
-    /* Recent logs */
-    httpd_resp_send_chunk(req, "<h2>Recent Logs</h2><pre>", HTTPD_RESP_USE_STRLEN);
-    if (s_log_mutex && xSemaphoreTake(s_log_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
-        int start = (s_log_count < LOG_LINES) ? 0 : s_log_head;
-        int total = (s_log_count < LOG_LINES) ? s_log_count : LOG_LINES;
-        for (int i = 0; i < total; i++) {
-            int idx = (start + i) % LOG_LINES;
-            html_escape_chunk(req, s_log_buf[idx]);
-            httpd_resp_send_chunk(req, "\n", 1);
-        }
-        xSemaphoreGive(s_log_mutex);
+    /* Recent logs (snapshot under spinlock, stream lock-free) */
+    if (httpd_resp_send_chunk(req, "<h2>Recent Logs</h2><pre>", HTTPD_RESP_USE_STRLEN) != ESP_OK) {
+        return ESP_FAIL;
     }
-    httpd_resp_send_chunk(req, "</pre></div>", HTTPD_RESP_USE_STRLEN);
+    char (*log_snap)[LOG_LINE_LEN] = malloc((size_t)LOG_LINES * LOG_LINE_LEN);
+    int log_total = 0;
+    if (log_snap) {
+        portENTER_CRITICAL(&s_log_lock);
+        int start = (s_log_count < LOG_LINES) ? 0 : s_log_head;
+        log_total = (s_log_count < LOG_LINES) ? s_log_count : LOG_LINES;
+        for (int i = 0; i < log_total; i++) {
+            int idx = (start + i) % LOG_LINES;
+            memcpy(log_snap[i], s_log_buf[idx], LOG_LINE_LEN);
+        }
+        portEXIT_CRITICAL(&s_log_lock);
+
+        esp_err_t send_err = ESP_OK;
+        for (int i = 0; i < log_total; i++) {
+            send_err = html_escape_chunk(req, log_snap[i]);
+            if (send_err != ESP_OK) {
+                break;
+            }
+            send_err = httpd_resp_send_chunk(req, "\n", 1);
+            if (send_err != ESP_OK) {
+                break;
+            }
+        }
+        free(log_snap);
+        if (send_err != ESP_OK) {
+            return ESP_FAIL;
+        }
+    }
+    if (httpd_resp_send_chunk(req, "</pre></div>", HTTPD_RESP_USE_STRLEN) != ESP_OK) {
+        return ESP_FAIL;
+    }
 
     send_page_end(req);
     return ESP_OK;
@@ -1236,6 +1468,12 @@ static esp_err_t update_post_handler(httpd_req_t *req)
     if (!check_auth(req))
         return send_auth_required(req);
 
+    if (s_reboot_scheduled) {
+        httpd_resp_set_status(req, "503 Service Unavailable");
+        httpd_resp_send(req, "Reboot in progress", HTTPD_RESP_USE_STRLEN);
+        return ESP_FAIL;
+    }
+
     if (s_ota_in_progress) {
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "OTA already in progress");
         return ESP_FAIL;
@@ -1269,18 +1507,27 @@ static esp_err_t update_post_handler(httpd_req_t *req)
         return ESP_FAIL;
     }
 
-    char buf[OTA_BUF_SIZE];
+    char *buf = malloc(OTA_BUF_SIZE);
+    if (!buf) {
+        ESP_LOGE(TAG, "OTA buffer alloc failed");
+        esp_ota_abort(ota_handle);
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Out of memory");
+        s_ota_in_progress = false;
+        return ESP_FAIL;
+    }
+
     size_t remaining = req->content_len;
     size_t written = 0;
     size_t next_log = OTA_LOG_INTERVAL;
     int timeouts = 0;
 
     while (remaining > 0) {
-        size_t to_read = remaining < sizeof(buf) ? remaining : sizeof(buf);
+        size_t to_read = remaining < OTA_BUF_SIZE ? remaining : OTA_BUF_SIZE;
         int received = httpd_req_recv(req, buf, to_read);
         if (received == HTTPD_SOCK_ERR_TIMEOUT) {
             if (++timeouts >= OTA_MAX_TIMEOUTS) {
                 ESP_LOGE(TAG, "OTA timed out at %u/%u bytes", (unsigned)written, (unsigned)req->content_len);
+                free(buf);
                 esp_ota_abort(ota_handle);
                 httpd_resp_send_err(req, HTTPD_408_REQ_TIMEOUT, "Upload timed out");
                 s_ota_in_progress = false;
@@ -1290,6 +1537,7 @@ static esp_err_t update_post_handler(httpd_req_t *req)
         }
         if (received <= 0) {
             ESP_LOGE(TAG, "OTA receive error at %u/%u bytes", (unsigned)written, (unsigned)req->content_len);
+            free(buf);
             esp_ota_abort(ota_handle);
             httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Receive error");
             s_ota_in_progress = false;
@@ -1300,6 +1548,7 @@ static esp_err_t update_post_handler(httpd_req_t *req)
         err = esp_ota_write(ota_handle, buf, (size_t)received);
         if (err != ESP_OK) {
             ESP_LOGE(TAG, "esp_ota_write failed: %s", esp_err_to_name(err));
+            free(buf);
             esp_ota_abort(ota_handle);
             httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "OTA write failed");
             s_ota_in_progress = false;
@@ -1315,6 +1564,8 @@ static esp_err_t update_post_handler(httpd_req_t *req)
             next_log += OTA_LOG_INTERVAL;
         }
     }
+
+    free(buf);
 
     err = esp_ota_end(ota_handle);
     if (err != ESP_OK) {
@@ -1335,7 +1586,7 @@ static esp_err_t update_post_handler(httpd_req_t *req)
     ESP_LOGI(TAG, "OTA complete: %u bytes written to %s", (unsigned)written, update_partition->label);
     httpd_resp_sendstr(req, "OK");
 
-    xTaskCreate(reboot_task, "ota_reboot", 3072, NULL, 5, NULL);
+    schedule_reboot("ota_reboot");
     return ESP_OK;
 }
 
@@ -1345,12 +1596,16 @@ esp_err_t web_server_start(taplink_config_t *cfg)
 {
     s_cfg = cfg;
 
-    s_log_mutex = xSemaphoreCreateMutex();
     esp_log_set_vprintf(log_vprintf);
 
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.stack_size = 8192;
     config.max_uri_handlers = 16;
+    config.lru_purge_enable = true;
+    config.keep_alive_enable = true;
+    config.keep_alive_idle = 10;
+    config.keep_alive_interval = 5;
+    config.keep_alive_count = 3;
     httpd_handle_t server = NULL;
 
     esp_err_t err = httpd_start(&server, &config);
